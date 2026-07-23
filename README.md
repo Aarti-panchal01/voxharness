@@ -14,7 +14,14 @@ code change, by hand, in every language they support. It does not scale, it is
 not reproducible, and the number that actually hangs callers up, the dead air
 before the agent responds, never shows up in a unit test.
 
-`voxharness` turns that manual call into one command you can run in CI:
+> **No human ever picks up a phone.** voxharness *is* the caller (the customer):
+> it plays each scripted customer line with Sarvam TTS, listens to your voice AI
+> agent's reply with Sarvam STT, measures the latency between the two, checks for
+> repetition, scores naturalness with Groq, then moves to the next turn. Your
+> agent is the only thing on the other end. The only thing a human touches is the
+> scorecard at the end.
+
+`voxharness` turns that manual test into one command you can run in CI:
 
 ```bash
 # --real places an actual call (needs credentials + a deployed media server);
@@ -157,33 +164,40 @@ sub-100ms "response." Latency is `t1 − t0`. Sub-frame precision via Twilio's
 phone, no keys, no network. This is what CI runs, and it is the fully verified
 path in v0.1.
 
-**Real mode (`--real`)** places an actual call:
+**Real mode** drives an actual call, fully automated, with **no human on either
+end** — Twilio carries the audio, Sarvam does STT + TTS, Groq scores naturalness.
+The media server (`voxharness serve`) is a WebSocket server Twilio's Media
+Streams connects to: it plays each customer line into the call, uses energy VAD
+to catch the exact moment your agent starts speaking (real time-to-first-token),
+collects and transcribes the agent's reply, and scores it. It needs a public
+`wss://` URL — a live instance runs on Render at `wss://voxharness.onrender.com/media`
+(see [DEPLOY.md](DEPLOY.md)).
 
-- **Twilio** originates the outbound call and streams audio.
-- **Sarvam AI** does STT + TTS for Hindi / Kannada / Telugu / Tamil.
-- **Groq** scores naturalness (free tier is plenty).
+There are two directions, both zero-human:
 
-Real mode has two parts:
-
-1. **The media server** (`voxharness serve`) — a WebSocket server Twilio's
-   Media Streams connects to during the call. It plays each user turn's audio
-   into the call, runs energy-based voice-activity detection to catch the exact
-   moment the agent starts speaking (real time-to-first-token), collects the
-   agent's audio, and transcribes it. It must be reachable at a public
-   `wss://` URL, so it needs hosting. A live instance runs on Render at
-   `wss://voxharness.onrender.com/media`. See [DEPLOY.md](DEPLOY.md) for deploy
-   details (Render free tier or Railway).
-2. **`voxharness dial --real`** — originates the Twilio call pointing at your
-   deployed media server, then polls it for the scorecard.
+**Outbound — voxharness calls your agent (`voxharness dial --real`).** voxharness
+originates a Twilio call to your agent's number, plays the customer turns, and
+polls for the scorecard.
 
 ```bash
 export VOXHARNESS_PUBLIC_WS_URL=wss://voxharness.onrender.com/media
 export TWILIO_ACCOUNT_SID=... TWILIO_AUTH_TOKEN=... TWILIO_FROM_NUMBER=+1XXXXXXXXXX
-# Protect a public media server: set the same token here and on the server, and
-# only requests carrying it may connect to /media or read /results.
-export VOXHARNESS_STREAM_TOKEN=$(openssl rand -hex 16)
-voxharness dial --real --number +91XXXXXXXXXX --scenario examples/basic-hindi-kyc.yaml
+export VOXHARNESS_STREAM_TOKEN=$(openssl rand -hex 16)   # match the server's token
+# --number is YOUR VOICE AGENT'S phone number (e.g. an Inverix Raya line).
+voxharness dial --real --number +91XXXXXXXXXX --scenario examples/inverix-raya-test.yaml
 ```
+
+**Inbound — your agent calls voxharness.** Point your voxharness Twilio number's
+"A call comes in" webhook at `https://<your-server>/twiml/inbound`. When your
+agent dials that number, Twilio hits the webhook, voxharness answers by bridging
+the call's audio to the media server, plays the customer, and scores the agent —
+exactly the same pipeline, no human answering. Configure the inbound scenario
+with `VOXHARNESS_INBOUND_SCENARIO_B64` (base64 of a scenario JSON) or pass
+`?scenario_b64=...` on the webhook URL.
+
+> The token now rides as a Stream `<Parameter>` (validated in the `start` event),
+> not a URL query string — a query on the `wss://` URL can break Twilio's Media
+> Streams handshake (error 31920).
 
 > **Security:** the media server's `/media` and `/results` endpoints are
 > unauthenticated unless `VOXHARNESS_STREAM_TOKEN` is set on the server. On any
