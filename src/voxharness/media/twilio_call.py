@@ -25,6 +25,7 @@ def scenario_to_b64(scenario: Scenario) -> str:
         "language": scenario.language,
         "naturalness_min": scenario.naturalness_min,
         "repetition_threshold": scenario.repetition_threshold,
+        "wait_for_greeting": scenario.wait_for_greeting,
         "turns": [
             {
                 "speak": t.speak,
@@ -60,10 +61,17 @@ def run_real_call(
     token = os.environ["TWILIO_AUTH_TOKEN"]
     from_number = os.environ["TWILIO_FROM_NUMBER"]
 
+    # Shared secret protecting the media server (if configured). It rides in the
+    # Stream URL so Twilio presents it on the WS upgrade, and on results polling.
+    stream_token = os.environ.get("VOXHARNESS_STREAM_TOKEN")
+    stream_url = ws_url
+    if stream_token:
+        stream_url += ("&" if "?" in stream_url else "?") + "token=" + stream_token
+
     b64 = scenario_to_b64(scenario)
     twiml = (
         "<Response><Connect>"
-        f'<Stream url="{ws_url}"><Parameter name="scenario_b64" value="{b64}"/></Stream>'
+        f'<Stream url="{stream_url}"><Parameter name="scenario_b64" value="{b64}"/></Stream>'
         "</Connect></Response>"
     )
 
@@ -72,9 +80,15 @@ def run_real_call(
     call_sid = call.sid
 
     base = results_base_url(ws_url)
+    params = {"token": stream_token} if stream_token else None
     deadline = time.monotonic() + poll_timeout_s
     while time.monotonic() < deadline:
-        resp = requests.get(f"{base}/results/{call_sid}", timeout=15)
+        try:
+            resp = requests.get(f"{base}/results/{call_sid}", params=params, timeout=15)
+        except requests.RequestException:
+            # transient network blip (e.g. cold-starting host) — keep polling
+            time.sleep(poll_interval_s)
+            continue
         if resp.status_code == 200:
             entry = resp.json()
             if entry.get("status") == "done":

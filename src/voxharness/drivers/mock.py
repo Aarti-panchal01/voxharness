@@ -12,16 +12,27 @@ import hashlib
 
 from .base import AgentConnection, AgentResponse, NaturalnessJudge
 
-# A small pool of natural, non-repeating agent replies. The point of cycling
-# through distinct lines is that the default mock never trips the repetition
-# check — tests opt into repetition explicitly via ``force_repeat``.
-_DEFAULT_REPLIES = [
-    "Namaste! Main aapki kaise madad kar sakti hoon?",
-    "Zaroor, main aapka account detail dekh rahi hoon.",
-    "Theek hai, iske liye mujhe aapse ek OTP verify karna hoga.",
-    "Aapka request note kar liya gaya hai, dhanyavaad.",
-    "Kya main aapke liye aur kuchh kar sakti hoon?",
-]
+# Small pools of natural, non-repeating agent replies, per language, so a mock
+# run reads sensibly in the scenario's language (an English scenario should not
+# come back in Hindi). Cycling distinct lines keeps the default mock from
+# tripping the repetition check — tests opt into repetition via ``force_repeat``.
+_REPLIES_BY_LANGUAGE = {
+    "hindi": [
+        "Namaste! Main aapki kaise madad kar sakti hoon?",
+        "Zaroor, main aapka account detail dekh rahi hoon.",
+        "Theek hai, iske liye mujhe aapse ek OTP verify karna hoga.",
+        "Aapka request note kar liya gaya hai, dhanyavaad.",
+        "Kya main aapke liye aur kuchh kar sakti hoon?",
+    ],
+    "english": [
+        "Hello! How can I help you today?",
+        "Sure, let me pull up your account details.",
+        "Okay, I'll need to verify a one-time code for that.",
+        "Your request has been noted, thank you.",
+        "Is there anything else I can help you with?",
+    ],
+}
+_DEFAULT_REPLIES = _REPLIES_BY_LANGUAGE["hindi"]
 
 _ROBOTIC_REPLY = "PRESS 1 FOR ACCOUNT. PRESS 2 TO EXIT. INVALID INPUT. PLEASE HOLD."
 
@@ -50,9 +61,15 @@ class MockAgentConnection(AgentConnection):
         self.force_latency_ms = force_latency_ms
         self.force_repeat = force_repeat
         self.robotic = robotic
-        self.replies = replies or _DEFAULT_REPLIES
+        # None -> pick a pool matching the scenario language at call time.
+        self._explicit_replies = replies
         self._turn = 0
         self._opened = False
+
+    def _pool(self, language: str) -> list[str]:
+        if self._explicit_replies:
+            return self._explicit_replies
+        return _REPLIES_BY_LANGUAGE.get(language.lower(), _DEFAULT_REPLIES)
 
     def open(self) -> None:
         self._opened = True
@@ -64,12 +81,13 @@ class MockAgentConnection(AgentConnection):
         if not self._opened:
             raise RuntimeError("connection not open; call open() first")
 
+        pool = self._pool(language)
         if self.robotic:
             reply = _ROBOTIC_REPLY
         elif self.force_repeat:
-            reply = self.replies[0]
+            reply = pool[0]
         else:
-            reply = self.replies[self._turn % len(self.replies)]
+            reply = pool[self._turn % len(pool)]
 
         if self.force_latency_ms is not None:
             latency = float(self.force_latency_ms)
