@@ -1,0 +1,32 @@
+# Inverix "Raya" exit-interview test.
+#
+# Raya is the voice AI agent under test: it calls a worker who is leaving a
+# company and conducts an exit interview. Here voxharness plays the WORKER
+# (the customer), and Raya is the agent. No human is involved on either side —
+# voxharness speaks each worker line via Sarvam TTS, listens to Raya's reply
+# via Sarvam STT, and scores latency / repetition / naturalness.
+#
+# wait_for_greeting: Raya speaks first (its opening), so voxharness listens to
+# and discards that greeting before playing the worker's first line.
+version: 1
+name: inverix-raya-test
+language: hindi
+naturalness_min: 70
+repetition_threshold: 0.85
+wait_for_greeting: true
+turns:
+  - speak: "Ji haan, main bol raha hoon."
+    expect_response_within_ms: 1400
+    expect_no_repetition: true
+  - speak: "Main company chhod raha hoon kyunki mujhe doosri jagah behtar salary mil rahi hai."
+    expect_response_within_ms: 1400
+    expect_no_repetition: true
+  - speak: "Kaam theek tha, lekin overtime ka paisa time par nahi milta tha."
+    expect_response_within_ms: 1400
+    expect_no_repetition: true
+  - speak: "Haan, supervisor ka vyavhaar accha tha."
+    expect_response_within_ms: 1400
+    expect_no_repetition: true
+  - speak: "Ji, main doston ko yahan kaam ke liye recommend kar sakta hoon. Dhanyavaad."
+    expect_response_within_ms: 1400
+    expect_no_repetition: true
