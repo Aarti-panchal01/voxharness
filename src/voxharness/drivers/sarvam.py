@@ -82,8 +82,9 @@ class SarvamTTS:
 class SarvamSTT:
     """Transcribe the agent's audio reply back to text."""
 
-    def __init__(self, model: str = "saarika:v2") -> None:
-        self.model = model
+    def __init__(self, model: str | None = None) -> None:
+        # saarika:v2 is deprecated; v2.5 is the current STT model. Overridable.
+        self.model = model or os.environ.get("SARVAM_STT_MODEL", "saarika:v2.5")
 
     def transcribe(self, audio_wav: bytes, language: str) -> str:
         import requests  # optional dep, imported lazily
