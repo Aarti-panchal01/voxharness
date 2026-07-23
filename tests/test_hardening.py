@@ -195,13 +195,41 @@ async def _auth_checks():
         assert (await client.get("/results/x")).status == 403          # no token
         assert (await client.get("/results/x?token=wrong")).status == 403
         assert (await client.get("/results/x?token=s3cret")).status == 404  # authed, unknown
-        assert (await client.get("/media")).status == 403              # WS upgrade rejected
+        # /media accepts the upgrade with a clean URL (Twilio-friendly); the
+        # token is validated from the Stream <Parameter> in the 'start' event,
+        # not the URL. A plain GET without WS headers is a 400.
+        assert (await client.get("/media")).status == 400
     finally:
         await client.close()
 
 
 def test_media_server_requires_token_when_set():
     asyncio.run(_auth_checks())
+
+
+async def _inbound_twiml_checks():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from voxharness.media.server import build_app
+
+    app = build_app(tts=FakeTTS(), stt=FakeSTT(), judge=FakeJudge(), stream_token="s3cret")
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        r = await client.get("/twiml/inbound")
+        assert r.status == 200
+        assert "text/xml" in r.headers["Content-Type"]
+        body = await r.text()
+        assert "<Connect><Stream" in body and "/media" in body
+        assert 'name="scenario_b64"' in body
+        assert 'name="token"' in body  # token as a Parameter...
+        assert "?token=" not in body   # ...never in the URL query
+    finally:
+        await client.close()
+
+
+def test_inbound_twiml_bridges_to_media():
+    asyncio.run(_inbound_twiml_checks())
 
 
 # ---------- CLI --json stdout purity ----------
