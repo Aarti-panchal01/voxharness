@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voxharness"
+version = "0.1.0"
+description = "Open-source CI harness that tests voice AI agents over real phone calls"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Aarti Panchal" }]
+keywords = ["voice-ai", "testing", "ci", "telephony", "twilio", "llm-agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+# Real drivers: place actual phone calls and hit real STT/TTS/LLM APIs.
+# The mock path (default) needs none of these.
+real = [
+    "requests>=2.31",
+    "twilio>=9.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+voxharness = "voxharness.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Aarti-panchal01/voxharness"
+Issues = "https://github.com/Aarti-panchal01/voxharness/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
