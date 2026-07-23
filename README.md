@@ -7,6 +7,8 @@
 
 **A CI harness that tests voice AI agents over real phone calls, automatically.**
 
+> 🌐 **Live web dashboard:** **[voxharness-web.vercel.app](https://voxharness-web.vercel.app)** — run tests and watch them stream in real time (latency gauge, live transcript, animated scorecard). Frontend source: [Aarti-panchal01/voxharness-web](https://github.com/Aarti-panchal01/voxharness-web).
+
 Voice teams test their agents by calling their own number and listening. Every
 code change, by hand, in every language they support. It does not scale, it is
 not reproducible, and the number that actually hangs callers up, the dead air
