@@ -45,10 +45,16 @@ def _api_key() -> str:
 
 
 class SarvamTTS:
-    """Synthesize user lines to speech to play to the agent."""
+    """Synthesize user lines to speech to play to the agent.
 
-    def __init__(self, speaker: str = "meera") -> None:
-        self.speaker = speaker
+    Defaults track Sarvam's current Bulbul model (v2). The old v1 speaker
+    'meera' is gone and returns HTTP 400, so the default speaker is 'anushka'
+    (a valid v2 voice). Model and speaker are overridable via env.
+    """
+
+    def __init__(self, speaker: str | None = None, model: str | None = None) -> None:
+        self.speaker = speaker or os.environ.get("SARVAM_TTS_SPEAKER", "anushka")
+        self.model = model or os.environ.get("SARVAM_TTS_MODEL", "bulbul:v2")
 
     def synthesize(self, text: str, language: str) -> bytes:
         import requests  # optional dep, imported lazily
@@ -60,11 +66,13 @@ class SarvamTTS:
                 "inputs": [text],
                 "target_language_code": _language_code(language),
                 "speaker": self.speaker,
+                "model": self.model,
                 "speech_sample_rate": 8000,  # telephony-grade
             },
             timeout=30,
         )
-        resp.raise_for_status()
+        if not resp.ok:
+            raise RuntimeError(f"Sarvam TTS {resp.status_code}: {resp.text[:300]}")
         audios = resp.json().get("audios") or []
         if not audios:
             raise RuntimeError("Sarvam TTS returned no audio")
@@ -87,5 +95,6 @@ class SarvamSTT:
             data={"language_code": _language_code(language), "model": self.model},
             timeout=30,
         )
-        resp.raise_for_status()
+        if not resp.ok:
+            raise RuntimeError(f"Sarvam STT {resp.status_code}: {resp.text[:300]}")
         return (resp.json().get("transcript") or "").strip()
