@@ -48,7 +48,9 @@ class RunResult:
 
     @property
     def hard_passed(self) -> bool:
-        return all(t.passed_hard for t in self.turns)
+        # A call with no measured turns (dropped/never-answered) is a failure,
+        # not a pass. all([]) is True, which would greenlight a broken call.
+        return bool(self.turns) and all(t.passed_hard for t in self.turns)
 
     @property
     def naturalness_passed(self) -> bool:

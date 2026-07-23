@@ -1,14 +1,19 @@
 """aiohttp server that Twilio Media Streams connects to during a live call.
 
 Endpoints:
-    GET  /health              -> liveness probe (Railway/uptime)
+    GET  /health              -> liveness probe (Render/uptime)
     GET  /results/{call_sid}  -> scorecard JSON (202 while running, 404 if unknown)
-    *    /media               -> Twilio Media Streams WebSocket
+    GET  /media               -> Twilio Media Streams WebSocket (HTTP upgrade)
+
+Auth: if ``VOXHARNESS_STREAM_TOKEN`` is set, ``/media`` and ``/results`` require
+a matching ``?token=`` query param (Twilio carries it in the Stream URL). Set it
+on any public deployment — an open ``/media`` lets anyone spend your Sarvam/Groq
+credits, and an open ``/results`` leaks call transcripts.
 
 The WebSocket handler runs the receive loop; a per-call driver task plays each
-user turn's audio, stamps end-of-speech, and waits for the agent turn to
-complete. The measuring itself lives in :class:`CallSession` — this file is
-just the Twilio wire protocol and the async coordination around it.
+user turn's audio, stamps end-of-speech, and waits for the agent turn. The
+measuring lives in :class:`CallSession`; this file is the Twilio wire protocol,
+auth, and async coordination around it.
 """
 
 from __future__ import annotations
@@ -27,8 +32,17 @@ from .call_session import CallSession, CallSessionConfig
 
 log = logging.getLogger("voxharness.media")
 
-# Where finished scorecards live until the CLI polls them.
+# Finished/in-flight scorecards until the CLI polls them. Bounded (see _store).
 RESULTS: dict[str, dict] = {}
+MAX_RESULTS = 500
+MAX_WS_MSG_BYTES = 65536  # a Twilio media frame is ~1KB; anything huge is abuse
+
+
+def _store(call_sid: str, entry: dict) -> None:
+    """Record a result, evicting the oldest so the store can't grow unbounded."""
+    RESULTS[call_sid] = entry
+    while len(RESULTS) > MAX_RESULTS:
+        RESULTS.pop(next(iter(RESULTS)))
 
 
 def _scenario_from_start(start: dict, request: web.Request) -> Scenario:
@@ -67,7 +81,7 @@ class _CallContext:
         self.stopped = False
 
     def _now(self) -> float:
-        return asyncio.get_event_loop().time()
+        return asyncio.get_running_loop().time()
 
     def on_inbound(self, ulaw: bytes) -> None:
         if self.session.on_inbound_frame(ulaw, self._now()):
@@ -77,42 +91,65 @@ class _CallContext:
         self.stopped = True
         self.agent_done.set()
 
-    async def drive(self) -> None:
-        """Play each user turn, then wait for the agent to respond."""
+    async def _await_agent(self) -> None:
+        guard = self.session.config.max_wait_ms / 1000.0 + 2.0
         try:
+            await asyncio.wait_for(self.agent_done.wait(), timeout=guard)
+        except asyncio.TimeoutError:
+            self.session.force_timeout(self._now())
+        self.agent_done.clear()
+
+    async def _play(self, frames) -> None:
+        # Pace against a monotonic deadline (not sleep-after-work) so playback
+        # tracks 8 kHz real-time and Twilio's buffer doesn't underrun.
+        loop = asyncio.get_running_loop()
+        next_t = loop.time()
+        step = self.session.config.frame_ms / 1000.0
+        for frame in frames:
+            if self.stopped:
+                return
+            await self.ws.send_str(_outbound_media(self.stream_sid, frame))
+            next_t += step
+            delay = next_t - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+        await self.ws.send_str(_mark(self.stream_sid, f"turn-{self.session._turn_index}"))
+
+    async def drive(self) -> None:
+        """Optionally hear the agent's greeting, then play each user turn and
+        wait for the agent to respond."""
+        try:
+            if self.session.wait_for_greeting and not self.stopped:
+                self.session.begin_greeting_listen(self._now())
+                await self._await_agent()
+
             while not self.stopped:
-                frames = self.session.next_user_frames()
+                # TTS is a blocking network call; keep it off the event loop.
+                frames = await asyncio.to_thread(self.session.next_user_frames)
                 if frames is None:
                     break
-                for frame in frames:
-                    if self.stopped:
-                        break
-                    await self.ws.send_str(_outbound_media(self.stream_sid, frame))
-                    await asyncio.sleep(self.session.config.frame_ms / 1000.0)
-                await self.ws.send_str(_mark(self.stream_sid, f"turn-{self.session._turn_index}"))
+                await self._play(frames)
                 self.session.on_user_playback_complete(self._now())
+                await self._await_agent()
 
-                guard = self.session.config.max_wait_ms / 1000.0 + 2.0
-                try:
-                    await asyncio.wait_for(self.agent_done.wait(), timeout=guard)
-                except asyncio.TimeoutError:
-                    self.session.force_timeout(self._now())
-                self.agent_done.clear()
-
-            result = self.session.build_result(self.judge)
-            RESULTS[self.call_sid] = {
-                "status": "done",
-                "scorecard": json.loads(render_json(result)),
-            }
-            log.info("call %s scored: %s", self.call_sid, RESULTS[self.call_sid]["scorecard"])
+            result = await asyncio.to_thread(self.session.build_result, self.judge)
+            if not result.turns:
+                _store(
+                    self.call_sid,
+                    {"status": "error", "error": "call ended before any turn completed"},
+                )
+            else:
+                _store(self.call_sid, {"status": "done", "scorecard": json.loads(render_json(result))})
+                log.info("call %s scored", self.call_sid)
         except Exception as exc:  # noqa: BLE001 - report, never crash the server
             log.exception("driver failed for call %s", self.call_sid)
-            RESULTS[self.call_sid] = {"status": "error", "error": str(exc)}
+            _store(self.call_sid, {"status": "error", "error": str(exc)})
 
 
-def build_app(*, tts=None, stt=None, judge=None, config=None) -> web.Application:
+def build_app(*, tts=None, stt=None, judge=None, config=None, stream_token=None) -> web.Application:
     """Construct the aiohttp app. Drivers default to the real Sarvam/Groq
-    implementations; tests inject fakes."""
+    implementations; tests inject fakes. ``stream_token`` defaults to
+    ``$VOXHARNESS_STREAM_TOKEN``; when set, /media and /results require it."""
     if tts is None or stt is None:
         from ..drivers.sarvam import SarvamSTT, SarvamTTS
 
@@ -124,11 +161,17 @@ def build_app(*, tts=None, stt=None, judge=None, config=None) -> web.Application
         judge = GroqNaturalnessJudge()
 
     config = config or CallSessionConfig()
+    token = stream_token if stream_token is not None else os.environ.get("VOXHARNESS_STREAM_TOKEN")
+
+    def authorized(request: web.Request) -> bool:
+        return not token or request.query.get("token") == token
 
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "service": "voxharness-media"})
 
     async def results(request: web.Request) -> web.Response:
+        if not authorized(request):
+            return web.json_response({"status": "forbidden"}, status=403)
         call_sid = request.match_info["call_sid"]
         entry = RESULTS.get(call_sid)
         if entry is None:
@@ -137,46 +180,70 @@ def build_app(*, tts=None, stt=None, judge=None, config=None) -> web.Application
             return web.json_response(entry, status=202)
         return web.json_response(entry)
 
-    async def media(request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(heartbeat=30)
+    async def media(request: web.Request) -> web.StreamResponse:
+        if not authorized(request):
+            return web.Response(status=403, text="forbidden")
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=MAX_WS_MSG_BYTES)
         await ws.prepare(request)
         ctx: _CallContext | None = None
         driver: asyncio.Task | None = None
+        call_sid = "unknown"
 
-        async for msg in ws:
-            if msg.type != WSMsgType.TEXT:
-                if msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.CLOSING):
-                    break
-                continue
-            data = json.loads(msg.data)
-            event = data.get("event")
-
-            if event == "start":
-                start = data["start"]
-                call_sid = start.get("callSid", "unknown")
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    if msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.CLOSING):
+                        break
+                    continue
                 try:
-                    scenario = _scenario_from_start(start, request)
-                except Exception as exc:  # noqa: BLE001
-                    RESULTS[call_sid] = {"status": "error", "error": str(exc)}
-                    log.error("call %s rejected: %s", call_sid, exc)
-                    await ws.close()
-                    return ws
-                session = CallSession(scenario, tts, stt, config)
-                ctx = _CallContext(ws, start["streamSid"], call_sid, session, judge)
-                RESULTS[call_sid] = {"status": "running"}
-                driver = asyncio.create_task(ctx.drive())
+                    data = json.loads(msg.data)
+                except (ValueError, TypeError):
+                    continue  # ignore a malformed frame; don't kill the call
+                event = data.get("event")
 
-            elif event == "media" and ctx is not None:
-                if data["media"].get("track", "inbound") == "inbound":
-                    ctx.on_inbound(base64.b64decode(data["media"]["payload"]))
+                if event == "start":
+                    start = data.get("start") or {}
+                    call_sid = start.get("callSid", "unknown")
+                    stream_sid = start.get("streamSid")
+                    try:
+                        scenario = _scenario_from_start(start, request)
+                        if not stream_sid:
+                            raise ValueError("start event missing streamSid")
+                    except Exception as exc:  # noqa: BLE001
+                        _store(call_sid, {"status": "error", "error": str(exc)})
+                        log.error("call %s rejected: %s", call_sid, exc)
+                        await ws.close()
+                        return ws
+                    session = CallSession(scenario, tts, stt, config)
+                    ctx = _CallContext(ws, stream_sid, call_sid, session, judge)
+                    _store(call_sid, {"status": "running"})
+                    driver = asyncio.create_task(ctx.drive())
 
-            elif event == "stop":
-                break
+                elif event == "media" and ctx is not None:
+                    media_obj = data.get("media") or {}
+                    if media_obj.get("track", "inbound") == "inbound":
+                        payload = media_obj.get("payload")
+                        if payload:
+                            try:
+                                raw = base64.b64decode(payload)
+                            except (ValueError, TypeError):
+                                continue
+                            ctx.on_inbound(raw)
 
-        if ctx is not None:
-            ctx.stop()
-        if driver is not None:
-            await driver
+                elif event == "stop":
+                    break
+        except Exception as exc:  # noqa: BLE001
+            log.exception("media handler error for call %s", call_sid)
+            if ctx is not None and RESULTS.get(call_sid, {}).get("status") == "running":
+                _store(call_sid, {"status": "error", "error": f"call handler error: {exc}"})
+        finally:
+            if ctx is not None:
+                ctx.stop()
+            if driver is not None:
+                try:
+                    await driver
+                except Exception:  # noqa: BLE001 - already recorded in RESULTS
+                    pass
         return ws
 
     app = web.Application()
@@ -189,6 +256,12 @@ def build_app(*, tts=None, stt=None, judge=None, config=None) -> web.Application
 def serve(host: str = "0.0.0.0", port: int | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     port = port or int(os.environ.get("PORT", "8080"))
+    if not os.environ.get("VOXHARNESS_STREAM_TOKEN"):
+        log.warning(
+            "VOXHARNESS_STREAM_TOKEN is not set: /media and /results are UNAUTHENTICATED. "
+            "Anyone with this URL can spend your Sarvam/Groq credits and read transcripts. "
+            "Set it on any public deployment."
+        )
     log.info("voxharness media server listening on %s:%s", host, port)
     web.run_app(build_app(), host=host, port=port, print=None)
 
