@@ -33,7 +33,13 @@ still work once a plan is active.
   - `SARVAM_API_KEY` — STT + TTS
   - `GROQ_API_KEY` — naturalness judge
   - `GROQ_MODEL` — optional, defaults to `llama-3.3-70b-versatile`
-  - `PORT` — provided automatically by Railway; the server reads it.
+  - `VOXHARNESS_STREAM_TOKEN` — shared secret gating `/media` and `/results`.
+    **Set this on any public deploy** (Render's blueprint generates one). Use the
+    same value in `VOXHARNESS_STREAM_TOKEN` wherever you run `dial --real`.
+    Without it, both endpoints are unauthenticated: anyone with the URL can spend
+    your Sarvam/Groq credits and read call transcripts.
+  - `PORT` — injected automatically by the host (Render and Railway both set it);
+    the server reads it.
 - Twilio credentials are **not** needed on the server. They live wherever you
   run `voxharness dial --real` (your laptop or CI), which originates the call.
 

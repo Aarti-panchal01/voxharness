@@ -1,5 +1,10 @@
 # voxharness
 
+[![ci](https://github.com/Aarti-panchal01/voxharness/actions/workflows/ci.yml/badge.svg)](https://github.com/Aarti-panchal01/voxharness/actions/workflows/ci.yml)
+&nbsp;![python](https://img.shields.io/badge/python-3.10%2B-blue)
+&nbsp;![license](https://img.shields.io/badge/license-MIT-green)
+&nbsp;![status](https://img.shields.io/badge/status-alpha-orange)
+
 **A CI harness that tests voice AI agents over real phone calls, automatically.**
 
 Voice teams test their agents by calling their own number and listening. Every
@@ -10,7 +15,9 @@ before the agent responds, never shows up in a unit test.
 `voxharness` turns that manual call into one command you can run in CI:
 
 ```bash
-voxharness dial --number +91XXXXXXXXXX --scenario examples/basic-hindi-kyc.yaml
+# --real places an actual call (needs credentials + a deployed media server);
+# drop --real to run the verified mock path with zero setup.
+voxharness dial --real --number +91XXXXXXXXXX --scenario examples/basic-hindi-kyc.yaml
 ```
 
 It dials your agent, runs a scripted conversation from a YAML file, and scores
@@ -99,6 +106,7 @@ name: basic-hindi-kyc
 language: hindi              # hindi | kannada | telugu | tamil | english
 naturalness_min: 70         # optional, 0-100
 repetition_threshold: 0.85  # optional, 0-1 similarity to count as a repeat
+wait_for_greeting: true     # optional: hear the agent's opening greeting first
 turns:
   - speak: "Namaste, mera naam Aarti hai"
     expect_response_within_ms: 1400
@@ -110,6 +118,9 @@ turns:
 - `speak` — the user line voxharness says to your agent.
 - `expect_response_within_ms` — latency budget for that turn (defaults to 1400).
 - `expect_no_repetition` — fail the turn if the agent's reply echoes an earlier one.
+- `wait_for_greeting` — set `true` for agents that greet before the caller speaks;
+  voxharness listens to and discards the greeting so turn 1 is measured against
+  your line, not the "hello."
 
 More examples in [`examples/`](examples/).
 
@@ -127,6 +138,14 @@ Naturalness is a model judgement, so it is non-deterministic in real mode. It
 is a warning by default on purpose: a harness that fails your build on a fuzzy
 score is a harness teams rip out. Opt in with `--fail-on-naturalness` when you
 want it enforced.
+
+**How latency is measured, precisely.** t0 is the moment voxharness finishes
+streaming your prompt audio into the call; prompt frames are paced against a
+real-time deadline, so t0 tracks playback-complete within Twilio's jitter
+buffer. Onset (t1) is the first frame of a *sustained* voiced run (3+ frames by
+default), not a single spike, so line echo and comfort noise can't fake a
+sub-100ms "response." Latency is `t1 − t0`. Sub-frame precision via Twilio's
+`mark` echo is on the roadmap.
 
 ---
 
@@ -158,8 +177,16 @@ Real mode has two parts:
 ```bash
 export VOXHARNESS_PUBLIC_WS_URL=wss://voxharness.onrender.com/media
 export TWILIO_ACCOUNT_SID=... TWILIO_AUTH_TOKEN=... TWILIO_FROM_NUMBER=+1XXXXXXXXXX
+# Protect a public media server: set the same token here and on the server, and
+# only requests carrying it may connect to /media or read /results.
+export VOXHARNESS_STREAM_TOKEN=$(openssl rand -hex 16)
 voxharness dial --real --number +91XXXXXXXXXX --scenario examples/basic-hindi-kyc.yaml
 ```
+
+> **Security:** the media server's `/media` and `/results` endpoints are
+> unauthenticated unless `VOXHARNESS_STREAM_TOKEN` is set on the server. On any
+> public deployment, set it (an open `/media` lets anyone spend your Sarvam/Groq
+> credits; an open `/results` exposes call transcripts). See [DEPLOY.md](DEPLOY.md).
 
 > **What is verified:** the full media pipeline — Twilio wire protocol, mu-law
 > codec, VAD, latency measurement, transcription hand-off, and scoring — is
@@ -222,7 +249,9 @@ so it is unit-tested with synthetic frames; the async server is a thin shell.
 ## Roadmap
 
 - ~~Twilio Media Streams media server~~ ✅ shipped (`voxharness serve`).
-- Barge-in / greeting-first agents: measure latency when the agent speaks first.
+- ~~Greeting-first agents~~ ✅ `wait_for_greeting` listens past the opening line.
+- `mark`-echo t0 for sub-frame latency precision (see "How latency is measured").
+- Barge-in: measure interruption handling when caller and agent overlap.
 - DPDP / consent-flow assertions: check the agent captured and logged consent
   before processing personal data, per India's 2026 rules.
 - Network-condition injection (packet loss, jitter, codec degradation).

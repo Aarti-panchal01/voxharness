@@ -25,3 +25,7 @@ services:
         sync: false
       - key: GROQ_MODEL
         value: llama-3.3-70b-versatile
+      # Shared secret protecting /media and /results. Render generates one; set
+      # the SAME value in VOXHARNESS_STREAM_TOKEN wherever you run `dial --real`.
+      - key: VOXHARNESS_STREAM_TOKEN
+        generateValue: true
