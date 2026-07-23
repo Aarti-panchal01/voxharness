@@ -12,6 +12,8 @@ env/
 # Env / secrets
 .env
 *.env
+.env.local
+.env*.local
 !.env.example
 
 # Test / tooling

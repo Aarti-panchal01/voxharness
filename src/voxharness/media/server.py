@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -110,10 +112,37 @@ def _mark(stream_sid: str, name: str) -> str:
     return json.dumps({"event": "mark", "streamSid": stream_sid, "mark": {"name": name}})
 
 
+# --- Dial Self-Hosted Audio Protocol framing (mulaw_8000, same bytes as Twilio) ---
+# Dial keys the socket by the call_id in the URL path, so outbound frames carry
+# no stream id: {"type": "media", "payload": "<base64>"}.
+def _dial_media(ulaw_frame: bytes) -> str:
+    return json.dumps({"type": "media", "payload": base64.b64encode(ulaw_frame).decode("ascii")})
+
+
+def _dial_mark(name: str) -> str:
+    return json.dumps({"type": "mark", "name": name})
+
+
+def _dial_authorized(request: web.Request) -> bool:
+    """Verify Dial's HMAC-SHA256 handshake signature (X-Dial-Signature).
+
+    Opt-in like the Twilio stream token: if DIAL_SIGNING_SECRET is unset we skip
+    verification. NOTE: confirm the exact signing base (path+query vs. full URL)
+    against Dial's live docs before trusting this in production.
+    """
+    secret = os.environ.get("DIAL_SIGNING_SECRET")
+    if not secret:
+        return True
+    sig = request.headers.get("X-Dial-Signature", "")
+    expect = hmac.new(secret.encode(), request.path_qs.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expect)
+
+
 class _CallContext:
     """Coordinates the receive loop and the turn driver for one call."""
 
-    def __init__(self, ws, stream_sid, call_sid, session, judge):
+    def __init__(self, ws, stream_sid, call_sid, session, judge, *,
+                 encode_media=None, encode_mark=None):
         self.ws = ws
         self.stream_sid = stream_sid
         self.call_sid = call_sid
@@ -121,6 +150,10 @@ class _CallContext:
         self.judge = judge
         self.agent_done = asyncio.Event()
         self.stopped = False
+        # Wire encoders default to the Twilio framing; the Dial handler injects
+        # its own so the driver below stays protocol-agnostic.
+        self.encode_media = encode_media or (lambda frame: _outbound_media(stream_sid, frame))
+        self.encode_mark = encode_mark or (lambda name: _mark(stream_sid, name))
 
     def _now(self) -> float:
         return asyncio.get_running_loop().time()
@@ -150,12 +183,12 @@ class _CallContext:
         for frame in frames:
             if self.stopped:
                 return
-            await self.ws.send_str(_outbound_media(self.stream_sid, frame))
+            await self.ws.send_str(self.encode_media(frame))
             next_t += step
             delay = next_t - loop.time()
             if delay > 0:
                 await asyncio.sleep(delay)
-        await self.ws.send_str(_mark(self.stream_sid, f"turn-{self.session._turn_index}"))
+        await self.ws.send_str(self.encode_mark(f"turn-{self.session._turn_index}"))
 
     async def drive(self) -> None:
         """Optionally hear the agent's greeting, then play each user turn and
@@ -417,11 +450,84 @@ def build_app(*, tts=None, stt=None, judge=None, config=None, stream_token=None)
                     pass
         return ws
 
+    async def dial_media(request: web.Request) -> web.StreamResponse:
+        """Dial Self-Hosted Audio Protocol WebSocket (replaces /media for Dial).
+
+        Dial opens one socket per call at wss://<host>/dial/media/<call_id> and
+        speaks JSON frames with a top-level ``type``. Configure the self-hosted
+        audio format as ``mulaw_8000`` so the payload bytes match what CallSession
+        already produces/consumes — no transcoding. The scenario rides on the
+        connection: ``?scenario_b64=`` on the configured URL, or ``call_connected``
+        metadata; falls back to the default inbound scenario."""
+        if not _dial_authorized(request):
+            return web.json_response({"status": "forbidden"}, status=403)
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=MAX_WS_MSG_BYTES)
+        await ws.prepare(request)
+        call_sid = request.match_info["call_id"]
+        ctx: _CallContext | None = None
+        driver: asyncio.Task | None = None
+
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    if msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.CLOSING):
+                        break
+                    continue
+                try:
+                    data = json.loads(msg.data)
+                except (ValueError, TypeError):
+                    continue
+                mtype = data.get("type")
+
+                if mtype == "call_connected":
+                    meta = data.get("metadata") or {}
+                    b64 = request.query.get("scenario_b64") or meta.get("scenario_b64") or _inbound_scenario_b64()
+                    try:
+                        scenario = parse_scenario(json.loads(base64.b64decode(b64)))
+                    except Exception as exc:  # noqa: BLE001
+                        _store(call_sid, {"status": "error", "error": f"bad scenario: {exc}"})
+                        log.error("dial call %s rejected: %s", call_sid, exc)
+                        await ws.close()
+                        return ws
+                    session = CallSession(scenario, tts, stt, config)
+                    ctx = _CallContext(ws, None, call_sid, session, judge,
+                                       encode_media=_dial_media, encode_mark=_dial_mark)
+                    _store(call_sid, {"status": "running"})
+                    driver = asyncio.create_task(ctx.drive())
+
+                elif mtype == "media" and ctx is not None:
+                    payload = data.get("payload")  # top-level base64, not nested under media.payload
+                    if payload:
+                        try:
+                            ctx.on_inbound(base64.b64decode(payload))
+                        except (ValueError, TypeError):
+                            continue
+
+                elif mtype == "ping_pong":
+                    await ws.send_str(json.dumps({"type": "ping_pong"}))
+
+                elif mtype == "call_ended":
+                    break
+        except Exception as exc:  # noqa: BLE001
+            log.exception("dial media handler error for call %s", call_sid)
+            if ctx is not None and RESULTS.get(call_sid, {}).get("status") == "running":
+                _store(call_sid, {"status": "error", "error": f"call handler error: {exc}"})
+        finally:
+            if ctx is not None:
+                ctx.stop()
+            if driver is not None:
+                try:
+                    await driver
+                except Exception:  # noqa: BLE001 - already recorded in RESULTS
+                    pass
+        return ws
+
     app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_get("/results/{call_sid}", results)
     app.router.add_get("/events/{call_sid}", events)  # SSE live stream for the web UI
     app.router.add_get("/media", media)  # Twilio Media Streams upgrades via HTTP GET
+    app.router.add_get("/dial/media/{call_id}", dial_media)  # Dial Self-Hosted Audio Protocol
     app.router.add_post("/twiml/inbound", inbound_twiml)  # inbound: agent dials in
     app.router.add_get("/twiml/inbound", inbound_twiml)
     return app

@@ -39,7 +39,13 @@ def _build_parser() -> argparse.ArgumentParser:
     dial.add_argument(
         "--real",
         action="store_true",
-        help="place a real call via Twilio + Sarvam + Groq (requires credentials)",
+        help="place a real call via <driver> + Sarvam + Groq (requires credentials)",
+    )
+    dial.add_argument(
+        "--driver",
+        choices=("twilio", "dial"),
+        default=os.environ.get("VOXHARNESS_DRIVER", "twilio"),
+        help="telephony backend for --real (default: twilio, or $VOXHARNESS_DRIVER)",
     )
     dial.add_argument("--language", help="override the scenario language")
     dial.add_argument(
@@ -61,15 +67,20 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _has_real_credentials() -> bool:
-    required = (
-        "TWILIO_ACCOUNT_SID",
-        "TWILIO_AUTH_TOKEN",
-        "TWILIO_FROM_NUMBER",
-        "SARVAM_API_KEY",
-        "GROQ_API_KEY",
-    )
-    return all(os.environ.get(k) for k in required)
+# Per-driver credential requirements. Sarvam + Groq are always needed (STT/TTS/
+# judge); the telephony vars depend on which backend places the call.
+_DRIVER_ENV = {
+    "twilio": ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER"),
+    "dial": ("DIAL_API_KEY", "DIAL_FROM_NUMBER"),
+}
+
+
+def _required_env(driver: str) -> tuple[str, ...]:
+    return _DRIVER_ENV[driver] + ("SARVAM_API_KEY", "GROQ_API_KEY")
+
+
+def _has_real_credentials(driver: str) -> bool:
+    return all(os.environ.get(k) for k in _required_env(driver))
 
 
 def _cmd_dial(args: argparse.Namespace) -> int:
@@ -106,30 +117,34 @@ def _dial_mock(args, scenario) -> int:
 
 def _dial_real(args, scenario) -> int:
     from .scorecard import render_text_from_payload
-    from .media.twilio_call import run_real_call
 
-    if not _has_real_credentials():
-        print(
-            "error: --real needs TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, "
-            "SARVAM_API_KEY and GROQ_API_KEY in the environment.",
-            file=sys.stderr,
-        )
+    driver = args.driver
+    if driver == "dial":
+        from .media.dial_call import run_real_call
+    else:
+        from .media.twilio_call import run_real_call
+
+    if not _has_real_credentials(driver):
+        need = ", ".join(_required_env(driver))
+        print(f"error: --real --driver {driver} needs {need} in the environment.", file=sys.stderr)
         return 2
     if not args.number:
         print("error: --real requires --number to dial", file=sys.stderr)
         return 2
     ws_url = args.server_url or os.environ.get("VOXHARNESS_PUBLIC_WS_URL")
     if not ws_url:
+        example = "wss://your-app.up.railway.app" + ("/dial/media" if driver == "dial" else "/media")
         print(
             "error: --real needs a media server URL via --server-url or "
-            "$VOXHARNESS_PUBLIC_WS_URL (e.g. wss://your-app.up.railway.app/media)",
+            f"$VOXHARNESS_PUBLIC_WS_URL (e.g. {example})",
             file=sys.stderr,
         )
         return 2
 
     banner = sys.stderr if args.json else sys.stdout
+    label = "Dial" if driver == "dial" else "Twilio"
     print(
-        f"voxharness {__version__}  ::  mode=real (Twilio + Sarvam + Groq)  scenario={scenario.name}",
+        f"voxharness {__version__}  ::  mode=real ({label} + Sarvam + Groq)  scenario={scenario.name}",
         file=banner,
     )
     print(f"dialing {args.number} via media server {ws_url} ...", file=banner)
