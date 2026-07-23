@@ -18,6 +18,10 @@ DEFAULT_LATENCY_BUDGET_MS = 1400
 DEFAULT_NATURALNESS_MIN = 70.0
 DEFAULT_REPETITION_THRESHOLD = 0.85
 
+# Bounds — a scenario is untrusted input on the open /media endpoint, so cap it.
+MAX_TURNS = 100
+MAX_SPEAK_CHARS = 2000
+
 # Languages the real Sarvam drivers are wired for. Mock mode accepts anything.
 SUPPORTED_LANGUAGES = {"hindi", "kannada", "telugu", "tamil", "english"}
 
@@ -42,6 +46,7 @@ class Scenario:
     turns: list[Turn]
     naturalness_min: float = DEFAULT_NATURALNESS_MIN
     repetition_threshold: float = DEFAULT_REPETITION_THRESHOLD
+    wait_for_greeting: bool = False
     version: int = 1
     source_path: str | None = field(default=None, compare=False)
 
@@ -68,12 +73,20 @@ def parse_scenario(data: Any, source_path: str | None = None) -> Scenario:
 
     raw_turns = data.get("turns")
     _require(isinstance(raw_turns, list) and raw_turns, "scenario needs a non-empty 'turns' list")
+    _require(
+        len(raw_turns) <= MAX_TURNS,
+        f"scenario has {len(raw_turns)} turns; the maximum is {MAX_TURNS}",
+    )
 
     turns: list[Turn] = []
     for i, raw in enumerate(raw_turns):
         _require(isinstance(raw, dict), f"turn {i} must be a mapping")
         speak = raw.get("speak")
         _require(isinstance(speak, str) and speak.strip(), f"turn {i} needs a non-empty 'speak'")
+        _require(
+            len(speak) <= MAX_SPEAK_CHARS,
+            f"turn {i} 'speak' exceeds {MAX_SPEAK_CHARS} characters",
+        )
 
         budget = raw.get("expect_response_within_ms")
         if budget is not None:
@@ -101,6 +114,9 @@ def parse_scenario(data: Any, source_path: str | None = None) -> Scenario:
     repetition_threshold = float(data.get("repetition_threshold", DEFAULT_REPETITION_THRESHOLD))
     _require(0 < repetition_threshold <= 1, "'repetition_threshold' must be between 0 and 1")
 
+    wait_for_greeting = data.get("wait_for_greeting", False)
+    _require(isinstance(wait_for_greeting, bool), "'wait_for_greeting' must be true/false")
+
     version = int(data.get("version", 1))
 
     return Scenario(
@@ -109,6 +125,7 @@ def parse_scenario(data: Any, source_path: str | None = None) -> Scenario:
         turns=turns,
         naturalness_min=naturalness_min,
         repetition_threshold=repetition_threshold,
+        wait_for_greeting=wait_for_greeting,
         version=version,
         source_path=source_path,
     )
