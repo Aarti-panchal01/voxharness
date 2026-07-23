@@ -103,6 +103,47 @@ def render_json(result: RunResult, fail_on_naturalness: bool = False) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
+def render_text_from_payload(payload: dict, fail_on_naturalness: bool = False) -> str:
+    """Render a scorecard from the JSON payload (used by --real, where the
+    result is computed on the media server and fetched over HTTP)."""
+    lines: list[str] = []
+    lines.append("=" * 68)
+    lines.append(
+        f"  voxharness scorecard  ::  {payload['scenario']}  ({payload['language']})"
+    )
+    lines.append("=" * 68)
+    for t in payload["turns"]:
+        lines.append("")
+        lines.append(f"  Turn {t['index'] + 1}  user: {t['user_text']}")
+        lines.append(f"           agent: {t['agent_transcript']}")
+        lines.append(
+            f"    latency      {_mark(t['latency_passed'])}  "
+            f"{t['latency_ms']:.0f}ms / {t['latency_budget_ms']}ms budget"
+        )
+        if t["expect_no_repetition"]:
+            if t["repeated_with_turn"] is None:
+                lines.append(f"    repetition   {_GREEN}  no earlier turn echoed")
+            else:
+                lines.append(
+                    f"    repetition   {_RED}  echoes turn {t['repeated_with_turn'] + 1}"
+                )
+        nat_ok = t["naturalness_passed"]
+        nat_mark = _mark(nat_ok) if fail_on_naturalness else (_GREEN if nat_ok else _WARN)
+        lines.append(f"    naturalness  {nat_mark}  {t['naturalness_score']:.0f}/100")
+    lines.append("")
+    lines.append("-" * 68)
+    lines.append(
+        f"  avg latency: {payload['avg_latency_ms']:.0f}ms   "
+        f"avg naturalness: {payload['avg_naturalness']:.0f}/100"
+    )
+    overall = payload["overall_passed"] if not fail_on_naturalness else (
+        payload["hard_passed"] and payload["naturalness_passed"]
+    )
+    lines.append(f"  OVERALL: {_mark(overall)}")
+    lines.append("=" * 68)
+    return "\n".join(lines)
+
+
 def passed_overall(result: RunResult, fail_on_naturalness: bool = False) -> bool:
     ok = result.hard_passed
     if fail_on_naturalness:

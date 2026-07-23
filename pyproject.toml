@@ -28,6 +28,7 @@ dependencies = [
 real = [
     "requests>=2.31",
     "twilio>=9.0",
+    "aiohttp>=3.9",
 ]
 dev = [
     "pytest>=8.0",
