@@ -10,6 +10,7 @@ phone call.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
@@ -54,7 +55,7 @@ def _build_parser() -> argparse.ArgumentParser:
     dial.set_defaults(func=_cmd_dial)
 
     serve = sub.add_parser("serve", help="run the Twilio Media Streams media server")
-    serve.add_argument("--host", default="0.0.0.0")
+    serve.add_argument("--host", default="0.0.0.0", help="bind address (default: 0.0.0.0)")
     serve.add_argument("--port", type=int, default=None, help="default: $PORT or 8080")
     serve.set_defaults(func=_cmd_serve)
     return parser
@@ -90,8 +91,10 @@ def _cmd_dial(args: argparse.Namespace) -> int:
 def _dial_mock(args, scenario) -> int:
     from .drivers.mock import MockAgentConnection, MockNaturalnessJudge
 
-    print(f"voxharness {__version__}  ::  mode=mock  scenario={scenario.name}")
-    print("(mock mode: no call placed. Pass --real with credentials to dial for real.)")
+    # In --json mode stdout must be pure JSON, so banners go to stderr.
+    banner = sys.stderr if args.json else sys.stdout
+    print(f"voxharness {__version__}  ::  mode=mock  scenario={scenario.name}", file=banner)
+    print("(mock mode: no call placed. Pass --real with credentials to dial for real.)", file=banner)
 
     result = run_scenario(scenario, MockAgentConnection(), MockNaturalnessJudge())
     if args.json:
@@ -124,8 +127,12 @@ def _dial_real(args, scenario) -> int:
         )
         return 2
 
-    print(f"voxharness {__version__}  ::  mode=real (Twilio + Sarvam + Groq)  scenario={scenario.name}")
-    print(f"dialing {args.number} via media server {ws_url} ...")
+    banner = sys.stderr if args.json else sys.stdout
+    print(
+        f"voxharness {__version__}  ::  mode=real (Twilio + Sarvam + Groq)  scenario={scenario.name}",
+        file=banner,
+    )
+    print(f"dialing {args.number} via media server {ws_url} ...", file=banner)
     try:
         payload = run_real_call(scenario, args.number, ws_url)
     except Exception as exc:  # noqa: BLE001 - surface the failure, do not fake a score
