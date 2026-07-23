@@ -61,17 +61,17 @@ def run_real_call(
     token = os.environ["TWILIO_AUTH_TOKEN"]
     from_number = os.environ["TWILIO_FROM_NUMBER"]
 
-    # Shared secret protecting the media server (if configured). It rides in the
-    # Stream URL so Twilio presents it on the WS upgrade, and on results polling.
+    # Shared secret protecting the media server (if configured). Passed as a
+    # Stream <Parameter> (validated in the 'start' event) rather than a URL query
+    # string — a query on the wss URL can break Twilio's Media Streams handshake
+    # (error 31920), so the URL stays clean. Still sent as a query on results
+    # polling (a plain HTTPS GET, where a query is fine).
     stream_token = os.environ.get("VOXHARNESS_STREAM_TOKEN")
-    stream_url = ws_url
-    if stream_token:
-        stream_url += ("&" if "?" in stream_url else "?") + "token=" + stream_token
-
     b64 = scenario_to_b64(scenario)
+    token_param = f'<Parameter name="token" value="{stream_token}"/>' if stream_token else ""
     twiml = (
         "<Response><Connect>"
-        f'<Stream url="{stream_url}"><Parameter name="scenario_b64" value="{b64}"/></Stream>'
+        f'<Stream url="{ws_url}"><Parameter name="scenario_b64" value="{b64}"/>{token_param}</Stream>'
         "</Connect></Response>"
     )
 

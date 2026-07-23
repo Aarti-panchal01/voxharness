@@ -64,6 +64,29 @@ def _count_reps(session: CallSession) -> int:
     return len(detect_repetition(transcripts, session.scenario.repetition_threshold).hits)
 
 
+# Scenario used for INBOUND calls (your agent dials voxharness) when none is
+# configured. Override with VOXHARNESS_INBOUND_SCENARIO_B64 (base64 of a
+# scenario JSON). No human is ever involved — voxharness plays the customer.
+DEFAULT_INBOUND_SCENARIO = {
+    "version": 1,
+    "name": "inbound-default",
+    "language": "hindi",
+    "naturalness_min": 70,
+    "wait_for_greeting": True,
+    "turns": [
+        {"speak": "Namaste, main ek chhoti si baat karna chahti hoon.", "expect_response_within_ms": 1400, "expect_no_repetition": True},
+        {"speak": "Kya aap mujhe apni service ke baare mein bata sakte hain?", "expect_response_within_ms": 1400, "expect_no_repetition": True},
+    ],
+}
+
+
+def _inbound_scenario_b64() -> str:
+    raw = os.environ.get("VOXHARNESS_INBOUND_SCENARIO_B64")
+    if raw:
+        return raw
+    return base64.b64encode(json.dumps(DEFAULT_INBOUND_SCENARIO).encode()).decode()
+
+
 def _scenario_from_start(start: dict, request: web.Request) -> Scenario:
     params = start.get("customParameters") or {}
     b64 = params.get("scenario_b64") or request.query.get("scenario_b64")
@@ -297,9 +320,33 @@ def build_app(*, tts=None, stt=None, judge=None, config=None, stream_token=None)
                     SUBSCRIBERS.pop(call_sid, None)
         return resp
 
+    async def inbound_twiml(request: web.Request) -> web.Response:
+        """Twilio Voice webhook for INBOUND mode: point your voxharness Twilio
+        number's 'A call comes in' webhook here. When your agent dials the
+        number, Twilio hits this and we return TwiML that bridges the call's
+        audio to /media with the scenario. voxharness then plays the customer
+        and scores the agent — no human answers."""
+        host = (
+            os.environ.get("VOXHARNESS_PUBLIC_HOST")
+            or request.headers.get("X-Forwarded-Host")
+            or request.headers.get("Host")
+            or request.host
+        )
+        b64 = request.query.get("scenario_b64") or _inbound_scenario_b64()
+        token_param = f'<Parameter name="token" value="{token}"/>' if token else ""
+        twiml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Response><Connect><Stream url="wss://{host}/media">'
+            f'<Parameter name="scenario_b64" value="{b64}"/>{token_param}'
+            "</Stream></Connect></Response>"
+        )
+        return web.Response(text=twiml, content_type="text/xml")
+
     async def media(request: web.Request) -> web.StreamResponse:
-        if not authorized(request):
-            return web.Response(status=403, text="forbidden")
+        # Accept the WS upgrade with a CLEAN url. Twilio Media Streams can fail
+        # its handshake (error 31920) when the wss URL carries a query string,
+        # so the token is NOT read from the query here — it is validated from the
+        # Stream's <Parameter name="token"> in the 'start' event below.
         ws = web.WebSocketResponse(heartbeat=30, max_msg_size=MAX_WS_MSG_BYTES)
         await ws.prepare(request)
         ctx: _CallContext | None = None
@@ -322,6 +369,13 @@ def build_app(*, tts=None, stt=None, judge=None, config=None, stream_token=None)
                     start = data.get("start") or {}
                     call_sid = start.get("callSid", "unknown")
                     stream_sid = start.get("streamSid")
+                    params = start.get("customParameters") or {}
+                    provided = params.get("token") or request.query.get("token")
+                    if token and provided != token:
+                        _store(call_sid, {"status": "error", "error": "unauthorized: missing or invalid stream token"})
+                        log.error("call %s rejected: bad stream token", call_sid)
+                        await ws.close()
+                        return ws
                     try:
                         scenario = _scenario_from_start(start, request)
                         if not stream_sid:
@@ -368,6 +422,8 @@ def build_app(*, tts=None, stt=None, judge=None, config=None, stream_token=None)
     app.router.add_get("/results/{call_sid}", results)
     app.router.add_get("/events/{call_sid}", events)  # SSE live stream for the web UI
     app.router.add_get("/media", media)  # Twilio Media Streams upgrades via HTTP GET
+    app.router.add_post("/twiml/inbound", inbound_twiml)  # inbound: agent dials in
+    app.router.add_get("/twiml/inbound", inbound_twiml)
     return app
 
 
