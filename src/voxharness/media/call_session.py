@@ -9,11 +9,18 @@ thin shell around it. Because the logic is pure, it is exercised end to end by
 unit tests with synthetic frames — no phone required.
 
 Turn lifecycle:
-    next_user_frames()          -> synthesize the user line, hand frames to the server to play
-    on_user_playback_complete(t)-> stamp end-of-user-speech; start listening
-    on_inbound_frame(ulaw, t)   -> VAD; first voiced frame stamps latency; silence ends the turn
-    (repeat)
-    build_result(judge)         -> a RunResult the scorecard renders
+    (optional) begin_greeting_listen(t)  -> for agents that speak first: hear
+                                            and discard the opening greeting
+    next_user_frames()                   -> synthesize a user line to play
+    on_user_playback_complete(t)         -> stamp end-of-user-speech; listen
+    on_inbound_frame(ulaw, t)            -> VAD; a *sustained* voiced run stamps
+                                            latency; trailing silence ends the turn
+    build_result(judge)                  -> a RunResult the scorecard renders
+
+Onset detection requires `min_voiced_frames` consecutive voiced frames before
+it stamps latency, and stamps it at the FIRST frame of that run. A single-frame
+line-echo blip or noise spike therefore cannot be mistaken for the agent
+starting to speak — the number that a CTO scrutinizes most.
 """
 
 from __future__ import annotations
@@ -71,6 +78,7 @@ class CallSessionConfig:
     max_wait_ms: int = 8000     # give up waiting for the agent to start
     frame_ms: int = 20          # duration one Twilio media frame represents
     vad_threshold: float = DEFAULT_RMS_THRESHOLD
+    min_voiced_frames: int = 3  # consecutive voiced frames to confirm speech onset
 
 
 @dataclass
@@ -84,10 +92,18 @@ class CallSession:
         self._state = _State.IDLE
         self._turn_index = -1
         self._measurements: list[TurnMeasurement] = []
-        self._t_user_end: float | None = None
+        self._greeting_transcript: str | None = None
+        self._in_greeting = False
+        self._reset_listen(0.0)
+
+    def _reset_listen(self, t: float) -> None:
+        self._t_user_end: float = t
         self._latency_ms: float | None = None
         self._buffer = bytearray()
+        self._pending = bytearray()      # voiced frames not yet confirmed as onset
         self._silence_run_ms = 0
+        self._voiced_run = 0
+        self._run_start_t: float | None = None
         self._heard_voice = False
 
     # --- driving the call --------------------------------------------------
@@ -95,6 +111,18 @@ class CallSession:
     @property
     def done(self) -> bool:
         return self._state is _State.DONE
+
+    @property
+    def wait_for_greeting(self) -> bool:
+        return self.scenario.wait_for_greeting
+
+    def begin_greeting_listen(self, t: float) -> None:
+        """Listen to (and discard) an agent that greets before the caller
+        speaks, so turn 0 is measured against the caller's line, not the
+        greeting."""
+        self._in_greeting = True
+        self._reset_listen(t)
+        self._state = _State.WAITING_AGENT
 
     def next_user_frames(self) -> list[bytes] | None:
         """Advance to the next user turn and return its audio as mu-law frames,
@@ -110,30 +138,39 @@ class CallSession:
 
     def on_user_playback_complete(self, t: float) -> None:
         """Server calls this the instant our audio finished playing."""
-        self._t_user_end = t
-        self._latency_ms = None
-        self._buffer.clear()
-        self._silence_run_ms = 0
-        self._heard_voice = False
+        self._in_greeting = False
+        self._reset_listen(t)
         self._state = _State.WAITING_AGENT
 
     def on_inbound_frame(self, ulaw: bytes, t: float) -> bool:
-        """Feed one inbound (agent) frame. Returns True when the agent's turn
-        is complete and the server should move to the next user turn."""
+        """Feed one inbound (agent) frame. Returns True when the current listen
+        phase (greeting or a turn) is complete and the server should advance."""
         if self._state not in (_State.WAITING_AGENT, _State.COLLECTING_AGENT):
             return False
         voiced = is_voiced(ulaw, self.config.vad_threshold)
 
         if self._state is _State.WAITING_AGENT:
             if voiced:
-                # First agent audio: this is the latency we came to measure.
-                self._latency_ms = (t - self._t_user_end) * 1000.0
-                self._heard_voice = True
-                self._buffer += ulaw
-                self._silence_run_ms = 0
-                self._state = _State.COLLECTING_AGENT
-            elif (t - self._t_user_end) * 1000.0 >= self.config.max_wait_ms:
-                self._record_no_response()
+                if self._voiced_run == 0:
+                    self._run_start_t = t
+                self._voiced_run += 1
+                self._pending += ulaw
+                if self._voiced_run >= self.config.min_voiced_frames:
+                    # Sustained voice: this is the real onset. Stamp latency at
+                    # the FIRST frame of the run, not the confirming frame.
+                    self._latency_ms = (self._run_start_t - self._t_user_end) * 1000.0
+                    self._heard_voice = True
+                    self._buffer += self._pending
+                    self._pending = bytearray()
+                    self._silence_run_ms = 0
+                    self._state = _State.COLLECTING_AGENT
+                return False
+            # a non-voiced frame breaks the run (was a blip / echo / noise)
+            self._voiced_run = 0
+            self._run_start_t = None
+            self._pending = bytearray()
+            if (t - self._t_user_end) * 1000.0 >= self.config.max_wait_ms:
+                self._end_no_response()
                 return True
             return False
 
@@ -144,57 +181,65 @@ class CallSession:
         else:
             self._silence_run_ms += self.config.frame_ms
             if self._silence_run_ms >= self.config.silence_ms:
-                self._finish_turn()
+                self._end_finish()
                 return True
         return False
 
     def force_timeout(self, t: float) -> None:
-        """Driver safety net: no frames arrived at all within the guard window."""
+        """Driver safety net when the guard window elapses."""
         if self._state in (_State.WAITING_AGENT, _State.COLLECTING_AGENT):
             if self._heard_voice:
-                self._finish_turn()
+                self._end_finish()
             else:
-                self._record_no_response()
+                self._end_no_response()
 
     # --- internal bookkeeping ---------------------------------------------
 
     def _current_turn(self):
         return self.scenario.turns[self._turn_index]
 
-    def _record_no_response(self) -> None:
+    def _end_no_response(self) -> None:
+        if self._in_greeting:
+            # Agent did not greet. Not a turn; just proceed to turn 0.
+            self._in_greeting = False
+            self._state = _State.IDLE
+            return
         turn = self._current_turn()
-        budget = self.scenario.budget_for(turn)
         self._measurements.append(
             TurnMeasurement(
                 index=self._turn_index,
                 user_text=turn.speak,
                 agent_transcript="",
                 latency_ms=float(self.config.max_wait_ms),
-                budget_ms=budget,
+                budget_ms=self.scenario.budget_for(turn),
                 responded=False,
                 expect_no_repetition=turn.expect_no_repetition,
             )
         )
-        # Turn settled. Go idle so trailing frames are ignored until the server
-        # starts the next user turn.
         self._state = _State.IDLE
 
-    def _finish_turn(self) -> None:
-        turn = self._current_turn()
-        budget = self.scenario.budget_for(turn)
+    def _end_finish(self) -> None:
         transcript = self.stt.transcribe(ulaw_to_wav8k(bytes(self._buffer)), self.scenario.language)
+        if self._in_greeting:
+            # Record the greeting for context, but it is not a scored turn.
+            self._in_greeting = False
+            self._greeting_transcript = transcript.strip()
+            self._state = _State.IDLE
+            return
+        turn = self._current_turn()
         self._measurements.append(
             TurnMeasurement(
                 index=self._turn_index,
                 user_text=turn.speak,
                 agent_transcript=transcript.strip(),
-                latency_ms=self._latency_ms if self._latency_ms is not None else float(budget),
-                budget_ms=budget,
+                latency_ms=self._latency_ms if self._latency_ms is not None else float(
+                    self.scenario.budget_for(turn)
+                ),
+                budget_ms=self.scenario.budget_for(turn),
                 responded=True,
                 expect_no_repetition=turn.expect_no_repetition,
             )
         )
-        # Turn settled. Go idle so trailing frames don't re-record this turn.
         self._state = _State.IDLE
 
     # --- results -----------------------------------------------------------
