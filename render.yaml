@@ -1,0 +1,27 @@
+# Render Blueprint — free-tier deploy of the voxharness media server.
+# Render supports WebSockets/WSS and public HTTPS out of the box, and reads
+# $PORT automatically (the server already binds it).
+#
+# Deploy: Render dashboard -> New -> Blueprint -> pick Aarti-panchal01/voxharness.
+# Then set SARVAM_API_KEY and GROQ_API_KEY in the service's Environment tab.
+# Your media server WSS URL will be: wss://<service>.onrender.com/media
+#
+# Note: the free tier sleeps after ~15 min idle (first request cold-starts in
+# ~50s). Warm it with a GET /health before dialing.
+services:
+  - type: web
+    name: voxharness
+    runtime: python
+    plan: free
+    buildCommand: pip install .[real]
+    startCommand: voxharness serve
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile
