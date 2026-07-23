@@ -2,7 +2,30 @@
 
 The media server is the piece that makes `--real` place and measure actual
 phone calls. Twilio Media Streams needs to reach it over a public `wss://`
-URL, so it has to be hosted. These instructions use Railway's free tier.
+URL, so it has to be hosted.
+
+## Live deployment
+
+A live instance runs on **Render** (free tier):
+
+- Health: <https://voxharness.onrender.com/health>
+- Media Streams WebSocket: `wss://voxharness.onrender.com/media`
+
+```bash
+export VOXHARNESS_PUBLIC_WS_URL=wss://voxharness.onrender.com/media
+```
+
+Render's free tier sleeps after ~15 min idle; warm it with
+`curl https://voxharness.onrender.com/health` before dialing.
+
+Deploy your own from the `render.yaml` blueprint: Render dashboard →
+New → Blueprint → pick the repo, then set `SARVAM_API_KEY` and `GROQ_API_KEY`
+in the service's Environment tab.
+
+## Railway (alternative, paid Hobby plan)
+
+Railway dropped its free tier; a project now needs a paid plan. These steps
+still work once a plan is active.
 
 ## What the server needs
 

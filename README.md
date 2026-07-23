@@ -149,13 +149,14 @@ Real mode has two parts:
    into the call, runs energy-based voice-activity detection to catch the exact
    moment the agent starts speaking (real time-to-first-token), collects the
    agent's audio, and transcribes it. It must be reachable at a public
-   `wss://` URL, so it needs hosting. See [DEPLOY.md](DEPLOY.md) for one-command
-   Railway deploy.
+   `wss://` URL, so it needs hosting. A live instance runs on Render at
+   `wss://voxharness.onrender.com/media`. See [DEPLOY.md](DEPLOY.md) for deploy
+   details (Render free tier or Railway).
 2. **`voxharness dial --real`** — originates the Twilio call pointing at your
    deployed media server, then polls it for the scorecard.
 
 ```bash
-export VOXHARNESS_PUBLIC_WS_URL=wss://your-app.up.railway.app/media
+export VOXHARNESS_PUBLIC_WS_URL=wss://voxharness.onrender.com/media
 export TWILIO_ACCOUNT_SID=... TWILIO_AUTH_TOKEN=... TWILIO_FROM_NUMBER=+1XXXXXXXXXX
 voxharness dial --real --number +91XXXXXXXXXX --scenario examples/basic-hindi-kyc.yaml
 ```
