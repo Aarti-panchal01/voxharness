@@ -142,19 +142,31 @@ path in v0.1.
 - **Sarvam AI** does STT + TTS for Hindi / Kannada / Telugu / Tamil.
 - **Groq** scores naturalness (free tier is plenty).
 
-Copy `.env.example` to `.env` and fill in credentials:
+Real mode has two parts:
+
+1. **The media server** (`voxharness serve`) — a WebSocket server Twilio's
+   Media Streams connects to during the call. It plays each user turn's audio
+   into the call, runs energy-based voice-activity detection to catch the exact
+   moment the agent starts speaking (real time-to-first-token), collects the
+   agent's audio, and transcribes it. It must be reachable at a public
+   `wss://` URL, so it needs hosting. See [DEPLOY.md](DEPLOY.md) for one-command
+   Railway deploy.
+2. **`voxharness dial --real`** — originates the Twilio call pointing at your
+   deployed media server, then polls it for the scorecard.
 
 ```bash
+export VOXHARNESS_PUBLIC_WS_URL=wss://your-app.up.railway.app/media
+export TWILIO_ACCOUNT_SID=... TWILIO_AUTH_TOKEN=... TWILIO_FROM_NUMBER=+1XXXXXXXXXX
 voxharness dial --real --number +91XXXXXXXXXX --scenario examples/basic-hindi-kyc.yaml
 ```
 
-> **Honest status for v0.1:** real mode places the call and the Sarvam/Groq
-> drivers are complete, but the turn-by-turn audio loop runs over Twilio Media
-> Streams, which needs a public `wss://` endpoint and a small media server.
-> That media server is the next milestone. Until it lands, real mode raises a
-> clear error rather than inventing a latency number it did not measure. The
-> mock path is the verified way to run voxharness today. voxharness never
-> reports a measurement it did not take.
+> **What is verified:** the full media pipeline — Twilio wire protocol, mu-law
+> codec, VAD, latency measurement, transcription hand-off, and scoring — is
+> exercised end to end by an in-process server test with a simulated Twilio
+> client (`tests/test_media_server.py`), so it runs in CI with no phone and no
+> keys. A live call additionally needs a deployed server, Sarvam/Groq keys, and
+> a real agent number to dial. voxharness never reports a measurement it did
+> not take: a no-response turn fails, it is never given a fake latency.
 
 ---
 
@@ -180,19 +192,36 @@ collects replies; it never knows whether it is talking to a real phone or a
 mock. Metrics are pure functions over the collected turns, so they are fast and
 impossible to make flaky.
 
+**Mock mode** (local, keyless):
+
 ```
-scenario.yaml ─▶ runner ─▶ AgentConnection (mock | twilio+sarvam) ─▶ replies
+scenario.yaml ─▶ runner ─▶ MockAgentConnection ─▶ replies
                     │
-                    ├─▶ latency     (per turn, vs budget)
-                    ├─▶ repetition  (cross-turn similarity)
-                    └─▶ naturalness (LLM judge)  ─▶ scorecard ─▶ exit code
+                    ├─▶ latency / repetition / naturalness ─▶ scorecard ─▶ exit code
 ```
+
+**Real mode** (over the phone):
+
+```
+dial --real ─▶ Twilio call ──(Media Streams wss)──▶ media server
+                                                       │  play TTS (Sarvam) into call
+                                                       │  VAD ─▶ time-to-first-token
+                                                       │  collect agent audio ─▶ STT (Sarvam)
+                                                       ▼
+                                       CallSession ─▶ metrics + Groq naturalness
+                                                       ▼
+                                       /results/{callSid} ◀── dial polls ─▶ scorecard
+```
+
+The state machine (`media/call_session.py`) is synchronous and transport-free,
+so it is unit-tested with synthetic frames; the async server is a thin shell.
 
 ---
 
 ## Roadmap
 
-- Twilio Media Streams media server (completes the real-telephony turn loop).
+- ~~Twilio Media Streams media server~~ ✅ shipped (`voxharness serve`).
+- Barge-in / greeting-first agents: measure latency when the agent speaks first.
 - DPDP / consent-flow assertions: check the agent captured and logged consent
   before processing personal data, per India's 2026 rules.
 - Network-condition injection (packet loss, jitter, codec degradation).
