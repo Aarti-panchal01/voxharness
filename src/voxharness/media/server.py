@@ -26,6 +26,7 @@ import os
 
 from aiohttp import WSMsgType, web
 
+from ..metrics.repetition import detect_repetition
 from ..scenario import Scenario, parse_scenario
 from ..scorecard import render_json
 from .call_session import CallSession, CallSessionConfig
@@ -37,12 +38,30 @@ RESULTS: dict[str, dict] = {}
 MAX_RESULTS = 500
 MAX_WS_MSG_BYTES = 65536  # a Twilio media frame is ~1KB; anything huge is abuse
 
+# Live event fan-out: per-call set of subscriber queues (the SSE endpoint).
+# Lets the web frontend watch a call turn-by-turn in real time.
+SUBSCRIBERS: dict[str, set["asyncio.Queue[dict]"]] = {}
+
 
 def _store(call_sid: str, entry: dict) -> None:
     """Record a result, evicting the oldest so the store can't grow unbounded."""
     RESULTS[call_sid] = entry
     while len(RESULTS) > MAX_RESULTS:
         RESULTS.pop(next(iter(RESULTS)))
+
+
+def publish(call_sid: str, event: dict) -> None:
+    """Broadcast a live event to every SSE subscriber of this call."""
+    for q in list(SUBSCRIBERS.get(call_sid, ())):
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            pass  # a slow client falling behind must not stall the call
+
+
+def _count_reps(session: CallSession) -> int:
+    transcripts = [m.agent_transcript for m in session._measurements]
+    return len(detect_repetition(transcripts, session.scenario.repetition_threshold).hits)
 
 
 def _scenario_from_start(start: dict, request: web.Request) -> Scenario:
@@ -117,8 +136,11 @@ class _CallContext:
 
     async def drive(self) -> None:
         """Optionally hear the agent's greeting, then play each user turn and
-        wait for the agent to respond."""
+        wait for the agent to respond. Publishes live events for SSE subscribers."""
+        sid = self.call_sid
+        total = len(self.session.scenario.turns)
         try:
+            publish(sid, {"type": "phase", "phase": "live"})
             if self.session.wait_for_greeting and not self.stopped:
                 self.session.begin_greeting_listen(self._now())
                 await self._await_agent()
@@ -128,22 +150,50 @@ class _CallContext:
                 frames = await asyncio.to_thread(self.session.next_user_frames)
                 if frames is None:
                     break
+                idx = self.session._turn_index
+                publish(sid, {"type": "user", "index": idx, "text": self.session.scenario.turns[idx].speak})
                 await self._play(frames)
                 self.session.on_user_playback_complete(self._now())
                 await self._await_agent()
 
+                ms = self.session._measurements
+                if ms and ms[-1].index == idx:
+                    m = ms[-1]
+                    publish(sid, {
+                        "type": "agent",
+                        "index": idx,
+                        "text": m.agent_transcript,
+                        "latencyMs": round(m.latency_ms),
+                        "latencyPass": bool(m.responded and m.latency_ms <= m.budget_ms),
+                        "responded": m.responded,
+                    })
+                    publish(sid, {
+                        "type": "metrics",
+                        "avgLatencyMs": round(sum(x.latency_ms for x in ms) / len(ms)),
+                        "repetitions": _count_reps(self.session),
+                        "progress": (idx + 1) / max(1, total),
+                    })
+
             result = await asyncio.to_thread(self.session.build_result, self.judge)
             if not result.turns:
-                _store(
-                    self.call_sid,
-                    {"status": "error", "error": "call ended before any turn completed"},
-                )
+                _store(sid, {"status": "error", "error": "call ended before any turn completed"})
+                publish(sid, {"type": "done", "passed": False, "error": "no turns completed", "scorecard": None})
             else:
-                _store(self.call_sid, {"status": "done", "scorecard": json.loads(render_json(result))})
-                log.info("call %s scored", self.call_sid)
+                payload = json.loads(render_json(result))
+                _store(sid, {"status": "done", "scorecard": payload})
+                publish(sid, {
+                    "type": "done",
+                    "passed": payload["overall_passed"],
+                    "avgLatencyMs": payload["avg_latency_ms"],
+                    "naturalness": payload["avg_naturalness"],
+                    "repetitions": _count_reps(self.session),
+                    "scorecard": payload,
+                })
+                log.info("call %s scored", sid)
         except Exception as exc:  # noqa: BLE001 - report, never crash the server
-            log.exception("driver failed for call %s", self.call_sid)
-            _store(self.call_sid, {"status": "error", "error": str(exc)})
+            log.exception("driver failed for call %s", sid)
+            _store(sid, {"status": "error", "error": str(exc)})
+            publish(sid, {"type": "done", "passed": False, "error": str(exc), "scorecard": None})
 
 
 def build_app(*, tts=None, stt=None, judge=None, config=None, stream_token=None) -> web.Application:
@@ -166,19 +216,86 @@ def build_app(*, tts=None, stt=None, judge=None, config=None, stream_token=None)
     def authorized(request: web.Request) -> bool:
         return not token or request.query.get("token") == token
 
+    # The web dashboard is cross-origin (Vercel), so results + events are CORS-open.
+    CORS = {"Access-Control-Allow-Origin": "*"}
+
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "service": "voxharness-media"})
 
     async def results(request: web.Request) -> web.Response:
         if not authorized(request):
-            return web.json_response({"status": "forbidden"}, status=403)
+            return web.json_response({"status": "forbidden"}, status=403, headers=CORS)
         call_sid = request.match_info["call_sid"]
         entry = RESULTS.get(call_sid)
         if entry is None:
-            return web.json_response({"status": "unknown", "call_sid": call_sid}, status=404)
+            return web.json_response({"status": "unknown", "call_sid": call_sid}, status=404, headers=CORS)
         if entry.get("status") == "running":
-            return web.json_response(entry, status=202)
-        return web.json_response(entry)
+            return web.json_response(entry, status=202, headers=CORS)
+        return web.json_response(entry, headers=CORS)
+
+    async def events(request: web.Request) -> web.StreamResponse:
+        """Server-Sent Events: live turn-by-turn stream for one call.
+
+        Terminal calls replay their final state and close; a running call is
+        streamed until 'done'; an unknown call emits {type:'unknown'} so the
+        client can fall back. Each message is `data: <json>\\n\\n`."""
+        if not authorized(request):
+            return web.json_response({"status": "forbidden"}, status=403, headers=CORS)
+        call_sid = request.match_info["call_sid"]
+        resp = web.StreamResponse(
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+                **CORS,
+            }
+        )
+        await resp.prepare(request)
+
+        async def send(ev: dict) -> None:
+            await resp.write(f"data: {json.dumps(ev)}\n\n".encode())
+
+        entry = RESULTS.get(call_sid)
+        if entry is None:
+            await send({"type": "unknown"})
+            return resp
+        if entry.get("status") == "done":
+            sc = entry["scorecard"]
+            await send({
+                "type": "done",
+                "passed": sc["overall_passed"],
+                "avgLatencyMs": sc["avg_latency_ms"],
+                "naturalness": sc["avg_naturalness"],
+                "scorecard": sc,
+            })
+            return resp
+        if entry.get("status") == "error":
+            await send({"type": "done", "passed": False, "error": entry.get("error"), "scorecard": None})
+            return resp
+
+        q: "asyncio.Queue[dict]" = asyncio.Queue(maxsize=200)
+        SUBSCRIBERS.setdefault(call_sid, set()).add(q)
+        try:
+            await send({"type": "phase", "phase": "live"})
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    await resp.write(b": ping\n\n")  # heartbeat keeps proxies open
+                    continue
+                await send(ev)
+                if ev.get("type") == "done":
+                    break
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        finally:
+            subs = SUBSCRIBERS.get(call_sid)
+            if subs:
+                subs.discard(q)
+                if not subs:
+                    SUBSCRIBERS.pop(call_sid, None)
+        return resp
 
     async def media(request: web.Request) -> web.StreamResponse:
         if not authorized(request):
@@ -249,6 +366,7 @@ def build_app(*, tts=None, stt=None, judge=None, config=None, stream_token=None)
     app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_get("/results/{call_sid}", results)
+    app.router.add_get("/events/{call_sid}", events)  # SSE live stream for the web UI
     app.router.add_get("/media", media)  # Twilio Media Streams upgrades via HTTP GET
     return app
 
