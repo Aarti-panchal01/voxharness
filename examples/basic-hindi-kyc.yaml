@@ -1,0 +1,14 @@
+# A short Hindi KYC-style call: greet, state intent to close an account.
+# Mirrors the kind of flow voxharness was built to test in production.
+version: 1
+name: basic-hindi-kyc
+language: hindi
+naturalness_min: 70
+repetition_threshold: 0.85
+turns:
+  - speak: "Namaste, mera naam Aarti hai"
+    expect_response_within_ms: 1400
+    expect_no_repetition: true
+  - speak: "Mujhe apna account band karna hai"
+    expect_response_within_ms: 1400
+    expect_no_repetition: true

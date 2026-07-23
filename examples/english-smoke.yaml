@@ -1,0 +1,13 @@
+# Minimal English smoke test. Used by CI to prove the harness runs end to end
+# on the mock path with zero credentials.
+version: 1
+name: english-smoke
+language: english
+naturalness_min: 70
+turns:
+  - speak: "Hi, my name is Aarti"
+    expect_response_within_ms: 1400
+    expect_no_repetition: true
+  - speak: "I want to close my account"
+    expect_response_within_ms: 1400
+    expect_no_repetition: true

@@ -1,0 +1,15 @@
+# Kannada account-closure flow with a tighter latency budget on the opener.
+version: 1
+name: kannada-account-close
+language: kannada
+naturalness_min: 70
+turns:
+  - speak: "Namaskara, nanna hesaru Aarti"
+    expect_response_within_ms: 1200
+    expect_no_repetition: true
+  - speak: "Nanage nanna account close maadabeku"
+    expect_response_within_ms: 1400
+    expect_no_repetition: true
+  - speak: "Sari, munde enu maadabeku?"
+    expect_response_within_ms: 1400
+    expect_no_repetition: true
