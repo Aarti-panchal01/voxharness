@@ -9,6 +9,10 @@
 
 > 🌐 **Live web dashboard:** **[voxharness-web.vercel.app](https://voxharness-web.vercel.app)** — run tests and watch them stream in real time (latency gauge, live transcript, animated scorecard). Frontend source: [Aarti-panchal01/voxharness-web](https://github.com/Aarti-panchal01/voxharness-web).
 
+![The website, with an example test run](docs/images/home.png)
+
+![Setting up a test](docs/images/new-test.png)
+
 Voice teams test their agents by calling their own number and listening. Every
 code change, by hand, in every language they support. It does not scale, it is
 not reproducible, and the number that actually hangs callers up, the dead air
@@ -40,6 +44,23 @@ Then it prints a scorecard and returns a non-zero exit code if a hard check
 regressed, so it fails your build the same way a broken test would.
 
 ---
+
+## The story
+
+**Why I built it.** During my internship, testing a voice agent meant phoning it and listening. After every change, someone had to do it again. I built the caller that does it for you, in one long day in July 2026.
+
+**What I learned**
+
+- The silence before a reply matters more to callers than most of what is said
+- Real phone audio is a different problem from clean recordings
+- A free practice mode lets people try it before setting up paid services
+
+**With more time**
+
+- Measure what happens when the caller interrupts
+- Repeat each call and report the range, not one number
+
+**Where it stands.** Finished as an alpha. Companies now sell this as a service, so I'm not taking it further.
 
 ## Why this exists
 
